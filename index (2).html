@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>My VR Camera</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#000;color:#fff;font-family:system-ui,sans-serif}
+video,canvas{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
+#perm{position:fixed;inset:0;z-index:2;background:#000;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:0 24px;overflow:auto}
+#perm h1{font-size:22px}#perm p{max-width:420px;line-height:1.5}
+#start{flex:none;width:220px;height:64px;font-size:20px;border:0;border-radius:32px;background:#fff;color:#000}
+#msg{position:fixed;left:0;right:0;top:8px;text-align:center;font-size:14px;text-shadow:0 0 4px #000}
+#yt{position:fixed;border:0;border-radius:12px;background:#000}
+#c{pointer-events:none}
+#key{position:fixed;left:8px;top:34px;width:200px;padding:8px;border-radius:8px;border:0}
+#link{position:fixed;right:8px;top:34px;width:200px;padding:8px;border-radius:8px;border:0}
+</style>
+</head>
+<body>
+<video id="v" autoplay playsinline muted></video>
+<iframe id="yt" allow="autoplay; encrypted-media" hidden></iframe>
+<canvas id="c"></canvas>
+<input id="link" placeholder="Paste YouTube link" hidden>
+<input id="key" placeholder="Paste YouTube API key" hidden>
+<div id="msg">Hold your phone sideways (landscape)</div>
+<div id="perm">
+<h1>Camera permission</h1>
+<p id="info">This app needs your camera to show the room and track your hand.</p>
+<button id="start">Allow camera</button>
+</div>
+<script type="module">
+const $=id=>document.getElementById(id), v=$('v'), c=$('c'), g=c.getContext('2d'), say=t=>$('msg').textContent=t;
+let remake=null, hand=null, lm=null, lastRun=0, pinched=false, flash=0;
+let yaw=0, pitch=0, sensor=false, origin=null, handMode=false;
+let dot={x:0,y:0};
+let open=false, playing=false, sound=false, typing=false, text='';
+const yt=$('yt'), link=$('link');
+// dx, dy: offset from the middle of the room view, in screen widths / heights
+const buttons=[
+  {id:'yt',t:'▶ YouTube',dx:-0.18,dy:0.34},
+  {id:'clock',t:'Clock',dx:0,dy:0.34},
+  {id:'ptr',t:'Pointer: center',dx:0.18,dy:0.34},
+  {id:'play',t:'Play / Pause',dx:-0.18,dy:0.17,screen:true},
+  {id:'sound',t:'Sound on / off',dx:0,dy:0.17,screen:true},
+  {id:'close',t:'Close',dx:0.18,dy:0.17,screen:true}
+];
+'qwertyuiop|asdfghjkl|zxcvbnm'.split('|').forEach((row,y)=>[...row].forEach((k,x)=>
+  buttons.push({id:'key',t:k,key:true,dx:(x-(row.length-1)/2)*0.09,dy:-0.05+y*0.13})));
+[['back','⌫',-0.27],['space','Space',-0.09],['go','Search',0.09],['done','Close',0.27]]
+  .forEach(([id,t,dx])=>buttons.push({id,t,dx,dy:0.34,key:true}));
+buttons.push({id:'google',t:'Google / Keyboard',dx:0.34,dy:0.34});
+let mode='video', list=[], page=0, current=0, curve=5, size=1, last=['videos?part=snippet&chart=mostPopular&regionCode=IN&maxResults=24'];
+const keyBox=$('key');
+let apiKey=''; try{apiKey=localStorage.getItem('ytkey')||'';}catch(e){}
+keyBox.onchange=()=>{apiKey=keyBox.value.trim();try{localStorage.setItem('ytkey',apiKey);}catch(e){} keyBox.blur();load(last[0]);};
+[['home','Home',-0.36,0.17],['shorts','Shorts',0.36,0.17],['up','▲',0.36,-0.2],['down','▼',0.36,-0.06],
+ ['curve+','Curve +',-0.36,-0.22],['curve-','Curve −',-0.36,-0.11],['big','Size +',-0.36,0],['small','Size −',-0.36,0.09]]
+  .forEach(([id,t,dx,dy])=>buttons.push({id,t,dx,dy,screen:true}));
+const visible=b=>!!b.key===typing&&(!b.screen||open)&&(!b.card||(mode==='home'&&b.n>=page*6&&b.n<page*6+6));
+async function load(path){
+  last=[path]; mode='home'; open=true; page=0; yt.src='about:blank'; yt.hidden=link.hidden=true;
+  keyBox.hidden=!!apiKey;
+  if(!apiKey){say('Paste your YouTube API key in the top left box');return;}
+  say('Loading…');
+  try{
+    const r=await fetch('https://www.googleapis.com/youtube/v3/'+path+'&key='+encodeURIComponent(apiKey));
+    const d=await r.json();
+    if(!r.ok)throw new Error(d.error.message);
+    list=d.items.map(i=>({video:i.id.videoId||i.id,title:i.snippet.title,src:i.snippet.thumbnails.medium.url}));
+    for(let i=buttons.length-1;i>=0;i--)if(buttons[i].card)buttons.splice(i,1);
+    list.forEach((x,n)=>{const img=new Image();img.src=x.src;buttons.push({id:'card',card:true,screen:true,n,img,t:x.title});});
+    say('Pinch a video. ▲ ▼ scrolls');
+  }catch(e){apiKey='';keyBox.hidden=false;say('YouTube: '+e.message);}
+}
+const search=(q,extra='')=>load('search?part=snippet&type=video&videoEmbeddable=true&maxResults=24'+extra+'&q='+encodeURIComponent(q));
+function scroll(step){
+  if(mode==='home')page=Math.max(0,Math.min(Math.ceil(list.length/6)-1,page+step));
+  else if(list.length){current=(current+step+list.length)%list.length;show(list[current].video);}
+}
+function screenBox(){
+  const o=anchor(), w=Math.min(c.width*0.55,c.height*0.56*16/9)*size, h=w*9/16;
+  return {x:o.x-w/2,y:o.y+c.height*0.08-h,w,h};
+}
+// bends the top and bottom edges of the picture
+function curved(){
+  const top=[],bottom=[];
+  for(let i=0;i<=20;i++){const x=i*5, d=curve*Math.sin(Math.PI*i/20);top.push(x+'% '+d+'%');bottom.unshift(x+'% '+(100-d)+'%');}
+  return 'polygon('+top.concat(bottom).join()+')';
+}
+const command=func=>yt.contentWindow.postMessage(JSON.stringify({event:'command',func,args:[]}),'*');
+function google(q){
+  mode='video'; keyBox.hidden=true;
+  yt.src='https://www.google.com/search?igu=1&q='+encodeURIComponent(q);
+  yt.hidden=link.hidden=false; open=true;
+}
+function show(video){
+  mode='video'; keyBox.hidden=true;
+  yt.src='https://www.youtube.com/embed/'+video+'?autoplay=1&mute=1&playsinline=1&enablejsapi=1';
+  yt.hidden=link.hidden=false; open=playing=true; sound=false;
+}
+link.onchange=()=>{
+  const m=link.value.match(/(?:v=|youtu\.be\/|shorts\/|live\/|embed\/)([\w-]{11})/);
+  if(m){show(m[1]);link.value='';link.blur();}else say('That is not a YouTube video link');
+};
+addEventListener('deviceorientation',e=>{
+  if(e.alpha==null)return;
+  const r=Math.PI/180, a=e.alpha*r, b=e.beta*r, k=e.gamma*r;
+  const x=-(Math.cos(a)*Math.sin(k)+Math.sin(a)*Math.sin(b)*Math.cos(k));
+  const y=-(Math.sin(a)*Math.sin(k)-Math.cos(a)*Math.sin(b)*Math.cos(k));
+  const z=-Math.cos(b)*Math.cos(k);
+  yaw=Math.atan2(x,y); pitch=Math.asin(Math.max(-1,Math.min(1,z)));
+  if(!origin)origin={yaw,pitch};
+  sensor=true;
+});
+
+let stream=null;
+const info=t=>$('info').textContent=t;
+if(!isSecureContext||!navigator.mediaDevices)info('Camera cannot work from this address. Open the https link from GitHub Pages in Chrome.');
+
+$('start').onclick=async()=>{
+  if(!stream){
+    try{
+      info('Tap "Allow" in the box Chrome shows.');
+      stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:640},height:{ideal:480}},audio:false});
+      info('Camera allowed.');
+      $('start').textContent='Start';
+    }catch(e){
+      info(e.name==='NotAllowedError'
+        ?'Camera is blocked. Tap the icon left of the web address, open Permissions, allow Camera, then reload the page.'
+        :'Camera did not open ('+e.name+'). Open the https link in Chrome and close other camera apps.');
+    }
+    return;
+  }
+  $('perm').remove();
+  try{
+    await document.documentElement.requestFullscreen();
+    await screen.orientation.lock('landscape');
+  }catch(e){}
+  try{
+    v.srcObject=stream;
+    await v.play();
+    requestAnimationFrame(loop);
+    say('Loading hand tracking…');
+    const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+    const {HandLandmarker,FilesetResolver}=await import(base+'/vision_bundle.mjs');
+    const files=await FilesetResolver.forVisionTasks(base+'/wasm');
+    const make=delegate=>HandLandmarker.createFromOptions(files,{
+      baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',delegate},
+      runningMode:'VIDEO',numHands:1});
+    remake=()=>make('CPU');
+    lm=await make('GPU').catch(remake);
+    say('Show your hand. Pinch thumb and index finger to click');
+    setTimeout(()=>{ if(!sensor){handMode=true;buttons[2].t='Pointer: finger';say('No motion sensor found. The pointer follows your finger');} },1500);
+  }catch(e){ say('Problem: '+e.message); }
+};
+
+// map camera coordinates to the screen
+function toScreen(p){
+  const s=Math.max(c.width/v.videoWidth,c.height/v.videoHeight);
+  return {x:(c.width-v.videoWidth*s)/2+p.x*v.videoWidth*s, y:(c.height-v.videoHeight*s)/2+p.y*v.videoHeight*s};
+}
+const dist=(p,q)=>Math.hypot(p.x-q.x,p.y-q.y);
+const wrap=a=>Math.atan2(Math.sin(a),Math.cos(a));
+
+function anchor(){
+  if(sensor&&!handMode){
+    const f=c.width*0.8;
+    return {x:c.width/2-wrap(yaw-origin.yaw)*f, y:c.height/2+(pitch-origin.pitch)*f};
+  }
+  return {x:c.width/2,y:c.height/2};
+}
+function place(btn){
+  if(btn.card){
+    const b=screenBox(), i=btn.n%6, w=b.w/3, h=b.h/2;
+    return {x:b.x+(i%3)*w+3, y:b.y+Math.floor(i/3)*h+3, w:w-6, h:h-6};
+  }
+  const o=anchor(), w=btn.id==='key'?c.width*0.08:Math.min(150,c.width*0.16), h=44;
+  return {x:o.x+btn.dx*c.width-w/2, y:o.y+btn.dy*c.height-h/2, w, h};
+}
+function click(btn){
+  if(btn.id==='google'){typing=true;text='';yt.hidden=link.hidden=true;say('Type, then press Search');}
+  else if(btn.key){
+    if(btn.id==='key')text+=btn.t;
+    else if(btn.id==='space')text+=' ';
+    else if(btn.id==='back')text=text.slice(0,-1);
+    else{
+      typing=false;
+      if(btn.id==='go'&&text){if(apiKey)search(text);else google(text);}
+      else if(mode==='video')yt.hidden=link.hidden=!open;
+    }
+    say(typing?'Search: '+text:'');
+  }
+  else if(btn.id==='yt')load(last[0]);
+  else if(btn.id==='card'){current=btn.n;show(list[current].video);}
+  else if(btn.id==='home')load('videos?part=snippet&chart=mostPopular&regionCode=IN&maxResults=24');
+  else if(btn.id==='shorts')search('shorts','&videoDuration=short&regionCode=IN');
+  else if(btn.id==='up')scroll(-1);
+  else if(btn.id==='down')scroll(1);
+  else if(btn.id==='curve+')curve=Math.min(14,curve+2);
+  else if(btn.id==='curve-')curve=Math.max(0,curve-2);
+  else if(btn.id==='big')size=Math.min(1.2,size+0.1);
+  else if(btn.id==='small')size=Math.max(0.6,size-0.1);
+  else if(btn.id==='clock')say(new Date().toLocaleTimeString());
+  else if(btn.id==='play'){command(playing?'pauseVideo':'playVideo');playing=!playing;}
+  else if(btn.id==='sound'){command(sound?'mute':'unMute');sound=!sound;}
+  else if(btn.id==='close'){yt.src='about:blank';yt.hidden=link.hidden=keyBox.hidden=true;open=false;}
+  else{
+    handMode=!handMode||!sensor;
+    btn.t='Pointer: '+(handMode?'finger':'center');
+  }
+}
+
+addEventListener('pointerdown',e=>{
+  if($('perm')||e.target===link||e.target===keyBox)return;
+  const btn=buttons.find(b=>{const r=place(b);return visible(b)&&e.clientX>r.x&&e.clientX<r.x+r.w&&e.clientY>r.y&&e.clientY<r.y+r.h;});
+  if(btn)click(btn);
+});
+
+function loop(now){
+  requestAnimationFrame(loop);
+  if(c.width!==innerWidth||c.height!==innerHeight){c.width=innerWidth;c.height=innerHeight;}
+  if(lm&&now-lastRun>90){
+    lastRun=now;
+    try{hand=lm.detectForVideo(v,now).landmarks[0]||null;}
+    catch(e){lm=null;say('Restarting hand tracking…');remake().then(m=>{lm=m;say('Show your hand');}).catch(x=>say('Hand tracking failed: '+x.message));}
+  }
+  g.clearRect(0,0,c.width,c.height);
+  let target={x:c.width/2,y:c.height/2}, clicked=false;
+  if(hand){
+    const p=hand.map(toScreen);
+    const ratio=dist(p[4],p[8])/dist(p[0],p[9]);
+    if(!pinched&&ratio<0.3){pinched=true;clicked=true;flash=now;}
+    if(ratio>0.45)pinched=false;
+    if(handMode)target={x:(p[4].x+p[8].x)/2,y:(p[4].y+p[8].y)/2};
+    g.strokeStyle='rgba(120,180,255,.8)';g.lineWidth=5;g.lineCap='round';
+    for(const f of [[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]]){
+      g.beginPath();f.forEach((i,n)=>n?g.lineTo(p[i].x,p[i].y):g.moveTo(p[i].x,p[i].y));g.stroke();
+    }
+  }else{pinched=false; if(handMode)target=dot;}
+  dot={x:dot.x+(target.x-dot.x)*0.4,y:dot.y+(target.y-dot.y)*0.4};
+
+  if(open){
+    const b=screenBox();
+    Object.assign(yt.style,{left:b.x+'px',top:b.y+'px',width:b.w+'px',height:b.h+'px',clipPath:curved()});
+  }
+  g.font='15px system-ui';g.textAlign='center';g.textBaseline='middle';
+  for(const btn of buttons){
+    if(!visible(btn))continue;
+    const r=place(btn);
+    const over=dot.x>r.x&&dot.x<r.x+r.w&&dot.y>r.y&&dot.y<r.y+r.h;
+    if(over&&clicked){click(btn);clicked=false;}
+    if(btn.card){
+      g.globalCompositeOperation='destination-over';
+      if(over){g.strokeStyle='#3f8cff';g.lineWidth=5;g.strokeRect(r.x,r.y,r.w,r.h);}
+      if(btn.img.complete&&btn.img.naturalWidth)g.drawImage(btn.img,r.x,r.y,r.w,r.h);
+      g.globalCompositeOperation='source-over';
+      continue;
+    }
+    g.fillStyle=over?'rgba(60,130,255,.9)':'rgba(20,20,24,.75)';
+    g.beginPath();g.rect(r.x,r.y,r.w,r.h);g.fill();
+    g.fillStyle='#fff';g.fillText(btn.t,r.x+r.w/2,r.y+r.h/2);
+  }
+  g.beginPath();g.arc(dot.x,dot.y,now-flash<200?14:7,0,7);
+  g.fillStyle=pinched?'#3f8cff':'#fff';g.fill();
+  g.lineWidth=2;g.strokeStyle='#000';g.stroke();
+}
+</script>
+</body>
+</html>
